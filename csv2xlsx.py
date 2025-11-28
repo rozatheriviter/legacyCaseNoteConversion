@@ -107,12 +107,13 @@ def extract_and_convert(case_notes_path: Path, template_path: Path):
         # Sort in descending order
         case_notes_df_sorted = case_notes_df.sort_values(by='Date', ascending=False)
         
+        # If case notes are empty, we might still want to produce an output (e.g. for Room Checks)
+        # So we don't return immediately, but we need to handle empty df in insertion.
         if case_notes_df_sorted.empty:
-            print(f"Skipping: '{case_notes_path.name}'. Case notes data is empty after sorting.")
-            return
-            
-        # Ensure 'Date' column is date-only for Excel insertion
-        case_notes_df_sorted['Date'] = case_notes_df_sorted['Date'].dt.date
+            print(f"  --> Case notes data is empty. proceeding to check for room checks...")
+        else:
+            # Ensure 'Date' column is date-only for Excel insertion
+            case_notes_df_sorted['Date'] = case_notes_df_sorted['Date'].dt.date
 
         # --- 2. Create Output File by Copying Template ---
         base_name = case_notes_path.name.rsplit('.', 1)[0]
@@ -155,14 +156,62 @@ def extract_and_convert(case_notes_path: Path, template_path: Path):
             for col_index, value in enumerate(row_data, start=1):
                 notes_sheet.cell(row=row_index, column=col_index, value=value)
 
-        # --- Sheet 3: Room Checks (Blank Placeholder) ---
+        # --- Sheet 3: Room Checks ---
         room_sheet = None
         try:
             room_sheet = workbook['Room Checks']
-            # Clear any data to ensure it is a blank placeholder
-            room_sheet.delete_rows(2, room_sheet.max_row)
+            room_sheet.delete_rows(2, room_sheet.max_row) # Clear existing
         except KeyError:
-            print("WARNING: Could not find a sheet named 'Room Checks'. Skipping conditional formatting for it.")
+             pass
+
+        # Check for [Client]_ROOMCHECKS.csv
+        # We assume it is in the same directory as the Case Notes CSV or Parent
+        # The naming convention for the room checks csv is: [Client Key]_ROOMCHECKS.csv
+        # We need to find it.
+        room_check_csv = None
+        parent_dir = case_notes_path.parent
+
+        # Search for any csv ending in _ROOMCHECKS.csv in the parent dir
+        # This is a bit loose but likely sufficient given the folder structure
+        for f in parent_dir.glob("*_ROOMCHECKS.csv"):
+             room_check_csv = f
+             break
+
+        if room_sheet and room_check_csv:
+             print(f"  --> Found Room Checks CSV: {room_check_csv.name}")
+             try:
+                 # Read Room Checks Data
+                 # Expected format: Client, HMIS#, (4 blank), Room Checks, (header), Data
+                 # Header is at line 8 usually (index 7) if we follow the writer format
+                 # We need to find the header row
+
+                 with room_check_csv.open('r', encoding='utf-8') as f:
+                      rc_lines = f.readlines()
+
+                 rc_header_index = -1
+                 for i, line in enumerate(rc_lines):
+                      if "Date,Type,Room,File" in line:
+                           rc_header_index = i
+                           break
+
+                 if rc_header_index != -1:
+                      rc_df = pd.read_csv(room_check_csv, skiprows=rc_header_index, header=0, encoding='utf-8')
+                      rc_df['Date'] = pd.to_datetime(rc_df['Date'], errors='coerce')
+                      rc_df = rc_df.sort_values(by='Date', ascending=False)
+                      rc_df['Date'] = rc_df['Date'].dt.date
+
+                      # Insert data into Room Checks sheet
+                      rc_data = rc_df.values.tolist()
+                      for row_index, row_data in enumerate(rc_data, start=2):
+                           for col_index, value in enumerate(row_data, start=1):
+                                room_sheet.cell(row=row_index, column=col_index, value=value)
+
+                      print(f"  --> Populated Room Checks sheet with {len(rc_data)} rows.")
+                 else:
+                      print("  --> Could not find header in Room Checks CSV.")
+
+             except Exception as e:
+                 print(f"  --> Error reading Room Checks CSV: {e}")
 
         # --- 4. Apply Column Widths and Alternating Row Colors ---
         
@@ -176,11 +225,15 @@ def extract_and_convert(case_notes_path: Path, template_path: Path):
         apply_alternating_row_color(profile_sheet, 1, 10, 'E') 
         
         # Case Notes (Data starts row 2)
-        apply_alternating_row_color(notes_sheet, 2, len(case_notes_df_sorted) + 1, 'C')
+        if not case_notes_df_sorted.empty:
+            apply_alternating_row_color(notes_sheet, 2, len(case_notes_df_sorted) + 1, 'C')
         
-        # Room Checks (Apply to first 100 rows for blank sheet)
+        # Room Checks
         if room_sheet:
-             apply_alternating_row_color(room_sheet, 2, 100, 'F') 
+             # Apply to populated rows or first 100 if empty
+             max_rc_row = room_sheet.max_row
+             apply_limit = max_rc_row if max_rc_row > 1 else 100
+             apply_alternating_row_color(room_sheet, 2, apply_limit, 'F')
         
         print("  --> Applied alternating row colors to all sheets.")
         

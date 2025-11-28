@@ -4,6 +4,7 @@ import os              # Standard module for interacting with the operating syst
 import glob            # Standard module for finding files matching a pattern (like '*.docx')
 import sys             # Standard module for system-specific parameters and functions (used for exit, executable path)
 import subprocess      # Standard module for running new applications/commands (used to run 'pip install')
+from pathlib import Path
 
 # --- Auto-Installation Function ---
 def install_module(package):
@@ -50,20 +51,39 @@ STOPPER_KEYS = [
 LOOKAHEAD_PATTERN = '|'.join([re.escape(k) for k in STOPPER_KEYS])
 
 
-def extract_client_identifiers(docx_filepath):
+def extract_client_identifiers(file_path):
     """
-    Extracts Client Name and ID (HMIS #) only from the filename, 
-    assuming the format: 'Client Name #ID.docx'.
+    Extracts Client Name and ID (HMIS #) from the filename or parent directory.
+    Format expected: 'Client Name #ID'
     """
     header_data = {}
-    # Get the filename without the path and extension
-    filename_base = os.path.splitext(os.path.basename(docx_filepath))[0]
-    # Regex to find a string followed by an optional space, a '#', and then digits
-    name_id_match = re.match(r'(.+?)\s*#(\d+)', filename_base)
-    # Extract Client Name (group 1) or use the whole filename if no match
-    header_data['Client Name'] = name_id_match.group(1).strip() if name_id_match else filename_base
-    # Extract Client ID (group 2) or set to 'N/A'
-    header_data['Client ID'] = name_id_match.group(2) if name_id_match else 'N/A'
+
+    # Helper to parse name and ID
+    def parse_name_id(text):
+        match = re.match(r'(.+?)\s*#(\d+)', text)
+        if match:
+            return match.group(1).strip(), match.group(2)
+        return None, None
+
+    # 1. Try filename first
+    filename_base = os.path.splitext(os.path.basename(file_path))[0]
+    client_name, client_id = parse_name_id(filename_base)
+
+    if not client_name:
+        # 2. Try parent directory
+        parent_dir = os.path.basename(os.path.dirname(file_path))
+        client_name, client_id = parse_name_id(parent_dir)
+
+    # 3. Fallback
+    if not client_name:
+        if parent_dir and "Room Check" in parent_dir:
+             # Try grandparent directory
+             grandparent_dir = os.path.basename(os.path.dirname(os.path.dirname(file_path)))
+             client_name, client_id = parse_name_id(grandparent_dir)
+
+    header_data['Client Name'] = client_name if client_name else "Unknown"
+    header_data['Client ID'] = client_id if client_id else "N/A"
+
     return header_data
 
 
@@ -179,69 +199,199 @@ def _extract_raw_notes(docx_filepath):
     return all_notes
 
 
-# --- BATCH EXECUTION (Simplified) ---
+def extract_metadata_from_filename(filename):
+    """
+    Extracts Date, Type (likely), and Room from filename.
+    Examples:
+    08-07-25 RM CHK 218.pdf
+    Room Check 218 - 2025-07-17.pdf
+    SC  218.pdf
+    Seperation Agreement 8_26_25.jpg
+    """
+    meta = {'Date': '', 'Type': 'Document', 'Room': '', 'Note': filename}
+
+    # Try to find date
+    date_match = re.search(r'(\d{1,2}[-/_]\d{1,2}[-/_]\d{2,4})|(\d{4}-\d{2}-\d{2})', filename)
+    if date_match:
+        date_str = date_match.group(0)
+        # Normalize separators
+        date_str = re.sub(r'[-_]', '/', date_str)
+        meta['Date'] = date_str
+
+    # Try to find room number (usually 3 digits)
+    room_match = re.search(r'\b(\d{3})\b', filename)
+    if room_match:
+        meta['Room'] = room_match.group(1)
+
+    # Determine type
+    lower_name = filename.lower()
+    if 'rm chk' in lower_name or 'room check' in lower_name:
+        meta['Type'] = 'Room Check'
+    elif 'agreement' in lower_name:
+        meta['Type'] = 'Agreement'
+    elif 'sc ' in lower_name: # Staff Check?
+        meta['Type'] = 'Staff Check'
+
+    return meta
+
+# --- BATCH EXECUTION ---
 def run_batch_conversion(base_directory="."):
     """
-    Finds all DOCX files and writes a CSV report containing only
-    Client Name, HMIS #, and Case Notes for each.
+    Finds all files (DOCX, PDF, Images) and writes CSV reports.
     """
 
-    # Find all .docx files recursively (case-insensitive search)
-    docx_files = glob.glob(os.path.join(base_directory, '**', '*.docx'), recursive=True)
-    docx_files += glob.glob(os.path.join(base_directory, '**', '*.DOCX'), recursive=True)
+    # Find all files recursively
+    all_files = glob.glob(os.path.join(base_directory, '**', '*'), recursive=True)
 
-    if not docx_files:
-        print(f"\n--- ERROR: No DOCX files found. ---")
+    docx_files = []
+    other_files = []
+
+    valid_exts = ['.pdf', '.jpg', '.jpeg', '.png']
+
+    for f in all_files:
+        if not os.path.isfile(f): continue
+        ext = os.path.splitext(f)[1].lower()
+        if ext == '.docx':
+            docx_files.append(f)
+        elif ext in valid_exts:
+            other_files.append(f)
+
+    if not docx_files and not other_files:
+        print(f"\n--- ERROR: No relevant files found. ---")
         return
 
-    print(f"\nFound {len(docx_files)} DOCX files to process.")
+    print(f"\nFound {len(docx_files)} DOCX files and {len(other_files)} other files to process.")
 
-    # Loop through every found DOCX file
+    # Track processed clients to ensure everyone gets a main CSV
+    processed_clients_dirs = set()
+
+    # 1. Process DOCX files (Case Notes)
     for input_file in docx_files:
-        print(f"--- Processing: {input_file} ---")
+        print(f"--- Processing DOCX: {input_file} ---")
 
-        base_dir = os.path.dirname(input_file) # Directory of the input file
-        # Filename without extension
+        base_dir = os.path.dirname(input_file)
+        processed_clients_dirs.add(base_dir) # Mark directory as having a DOCX
+
         base_name = os.path.splitext(os.path.basename(input_file))[0] 
-        # Create output filename in the same directory
         output_file = os.path.join(base_dir, f"{base_name}_CASENOTES_extracted.csv")
 
-        # 1. EXTRACT DATA
-        header_data = extract_client_identifiers(input_file) # From filename
-        raw_notes = _extract_raw_notes(input_file) # From document content
+        header_data = extract_client_identifiers(input_file)
+        raw_notes = _extract_raw_notes(input_file)
 
-        # 2. WRITE LEAN CSV
         try:
-            # Open the new CSV file for writing
             with open(output_file, 'w', newline='', encoding='utf-8') as csvfile:
                 writer = csv.writer(csvfile)
-
-                # Write Client & HMIS # in key/value format (A1, B1, A2, B2)
                 writer.writerow(['Client', header_data.get('Client Name', '')])
                 writer.writerow(['HMIS #', header_data.get('Client ID', '')])
-
-                # Write empty lines for visual separation in the CSV
-                for _ in range(4):
-                    writer.writerow(['', '']) 
-                
-                # --- Write Case Notes Section Header ---
+                for _ in range(4): writer.writerow(['', ''])
                 writer.writerow(['Case Notes', ''])
-                # Write the column headers for the notes data
                 writer.writerow(['Date', 'Staff', 'Note'])
-
-                # Write each extracted note as a new row
                 for note in raw_notes:
-                    writer.writerow([
-                        note.get('Date', ''),
-                        note.get('Staff', ''),
-                        note.get('Note', '')
-                    ])
-
+                    writer.writerow([note.get('Date', ''), note.get('Staff', ''), note.get('Note', '')])
             print(f"--- SUCCESS: extracted casenote: {os.path.basename(output_file)}")
         except Exception as e:
             print(f"--- ERROR: Failed to write CSV for {input_file}. Error: {e} ---")
-
         print("-" * 20)
+
+    # 2. Process Other Files (Room Checks / Attachments)
+    # Group by client (Parent Directory usually)
+    files_by_client = {}
+    for input_file in other_files:
+        # Determine client identifier context
+        # If file is in "Room Check" folder, parent is that, grandparent is Client
+        # If file is in Client folder, parent is Client
+        path_parts = Path(input_file).parts
+        client_dir = None
+
+        # Heuristic: look for directory matching "Name ID" pattern
+        for part in reversed(path_parts[:-1]):
+            if re.match(r'.+?\s*#\d+', part):
+                client_dir = part
+                break
+
+        if not client_dir:
+            # Fallback to parent dir name
+            client_dir = os.path.basename(os.path.dirname(input_file))
+
+        if client_dir not in files_by_client:
+            files_by_client[client_dir] = []
+        files_by_client[client_dir].append(input_file)
+
+    for client_key, files in files_by_client.items():
+        print(f"--- Processing Room Checks/Files for: {client_key} ---")
+
+        # We need a location to save the CSV. We'll use the directory of the first file's parent (or grandparent)
+        # Ideally we want it where the DOCX csv would be.
+        # Let's try to put it in the base directory of the client if possible.
+
+        first_file = files[0]
+        # Try to find the actual directory path for the client_key
+        client_path = None
+        current_path = os.path.dirname(first_file)
+        while current_path and len(Path(current_path).parts) > len(Path(base_directory).parts):
+            if os.path.basename(current_path) == client_key:
+                client_path = current_path
+                break
+            current_path = os.path.dirname(current_path)
+
+        if not client_path:
+            client_path = os.path.dirname(first_file) # Fallback
+
+        header_data = extract_client_identifiers(files[0]) # Use first file to guess client info
+
+        # Check if we need to create a stub main CSV (if no DOCX processed for this path)
+        # Note: client_path might be '.../Cox, Stephen 1136023'.
+        # We checked processed_clients_dirs which has base_dir of docx files.
+        # If client_path is not in processed_clients_dirs, we might need a stub.
+
+        stub_needed = True
+        # Check exact match or subdirectory relationship
+        for p_dir in processed_clients_dirs:
+            if p_dir == client_path or client_path.startswith(p_dir):
+                stub_needed = False
+                break
+
+        if stub_needed:
+             # Create a stub _CASENOTES_extracted.csv
+             stub_filename = f"{client_key}_CASENOTES_extracted.csv"
+             stub_file = os.path.join(client_path, stub_filename)
+             if not os.path.exists(stub_file):
+                 print(f"--- Creating stub Case Notes CSV for {client_key} ---")
+                 try:
+                    with open(stub_file, 'w', newline='', encoding='utf-8') as csvfile:
+                        writer = csv.writer(csvfile)
+                        writer.writerow(['Client', header_data.get('Client Name', '')])
+                        writer.writerow(['HMIS #', header_data.get('Client ID', '')])
+                        for _ in range(4): writer.writerow(['', ''])
+                        writer.writerow(['Case Notes', ''])
+                        writer.writerow(['Date', 'Staff', 'Note'])
+                        # No notes
+                    print(f"--- SUCCESS: created stub CSV: {os.path.basename(stub_file)}")
+                    processed_clients_dirs.add(client_path) # Mark as processed
+                 except Exception as e:
+                    print(f"--- ERROR: Failed to write stub CSV for {client_key}. Error: {e} ---")
+
+        # Output filename: [ClientName] #ID_ROOMCHECKS.csv
+        # Using client key which is usually the directory name
+        output_file = os.path.join(client_path, f"{client_key}_ROOMCHECKS.csv")
+
+        try:
+            with open(output_file, 'w', newline='', encoding='utf-8') as csvfile:
+                writer = csv.writer(csvfile)
+                writer.writerow(['Client', header_data.get('Client Name', '')])
+                writer.writerow(['HMIS #', header_data.get('Client ID', '')])
+                for _ in range(4): writer.writerow(['', ''])
+                writer.writerow(['Room Checks', ''])
+                writer.writerow(['Date', 'Type', 'Room', 'File'])
+
+                for f_path in files:
+                    fname = os.path.basename(f_path)
+                    meta = extract_metadata_from_filename(fname)
+                    writer.writerow([meta['Date'], meta['Type'], meta['Room'], fname])
+
+            print(f"--- SUCCESS: created room checks CSV: {os.path.basename(output_file)}")
+        except Exception as e:
+            print(f"--- ERROR: Failed to write Room Check CSV for {client_key}. Error: {e} ---")
 
 # Standard entry point for a Python script
 if __name__ == "__main__":
