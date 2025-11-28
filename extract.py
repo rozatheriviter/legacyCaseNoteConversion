@@ -16,6 +16,11 @@ except ImportError:
     print("Please install it: pip install python-docx")
     sys.exit(1)
 
+try:
+    import pypdf
+except ImportError:
+    print("\n--- WARNING: 'pypdf' not installed. PDF processing will be limited. ---")
+
 # --- Configuration ---
 # A temporary folder name used to extract the contents of the input ZIP
 TEMP_DIR = 'temp_zip_extraction_dir'
@@ -74,23 +79,40 @@ def filter_and_copy_to_folder(input_zip_filepath, output_folder_path):
         with zipfile.ZipFile(input_zip_filepath, 'r') as zip_ref:
             zip_ref.extractall(TEMP_DIR)
 
-        # 4. Find all .docx files (case-insensitive) inside the temporary directory recursively
-        docx_files = glob.glob(os.path.join(TEMP_DIR, '**', '*.docx'), recursive=True)
-        docx_files += glob.glob(os.path.join(TEMP_DIR, '**', '*.DOCX'), recursive=True)
-        files_found = len(docx_files)
+        # 4. Find all files inside the temporary directory recursively
+        all_files = glob.glob(os.path.join(TEMP_DIR, '**', '*'), recursive=True)
+        files_found = 0
 
-        if not docx_files:
-            print(f"No DOCX files found inside the ZIP file.")
+        # Filter for relevant extensions
+        relevant_extensions = ['.docx', '.pdf', '.jpg', '.jpeg', '.png']
+        candidate_files = [f for f in all_files if os.path.isfile(f) and os.path.splitext(f)[1].lower() in relevant_extensions]
+        files_found = len(candidate_files)
+
+        if not candidate_files:
+            print(f"No relevant files (DOCX, PDF, JPG, PNG) found inside the ZIP file.")
             return
 
-        # 5. Process each DOCX file
-        for docx_path in docx_files:
+        # 5. Process each file
+        for file_path in candidate_files:
             # Get the path of the file relative to the temp folder (this preserves the original folder structure)
-            relative_path = os.path.relpath(docx_path, TEMP_DIR)
+            relative_path = os.path.relpath(file_path, TEMP_DIR)
+            extension = os.path.splitext(file_path)[1].lower()
 
             print(f"  [Checking] {relative_path}...")
 
-            if is_case_file(docx_path):
+            is_valid = False
+            if extension == '.docx':
+                if is_case_file(file_path):
+                    is_valid = True
+                else:
+                    print(f"  [Skipped] {relative_path}: Missing 'Entry/Exit Date' tag.")
+            else:
+                # For non-DOCX files (PDF, JPG, etc.), we accept them if they are likely part of the case file structure.
+                # Since we are processing a client folder structure, we assume non-DOCX files are attachments/records.
+                # We can refine this logic if needed (e.g. check for "Room Check" in path).
+                is_valid = True
+
+            if is_valid:
                 # Check passed! Define the destination path in the new output folder
                 destination_path = os.path.join(output_folder_path, relative_path)
 
@@ -98,13 +120,10 @@ def filter_and_copy_to_folder(input_zip_filepath, output_folder_path):
                 os.makedirs(os.path.dirname(destination_path), exist_ok=True)
 
                 # Copy the file from the temporary location to the final output folder
-                shutil.copy2(docx_path, destination_path) # copy2 attempts to preserve metadata
+                shutil.copy2(file_path, destination_path) # copy2 attempts to preserve metadata
 
                 files_matched += 1
                 print(f"  [MATCHED] Copied {relative_path} to output folder.")
-            else:
-                # Check failed. Skip this file.
-                print(f"  [Skipped] {relative_path}: Missing 'Entry/Exit Date' tag.")
 
 
     except FileNotFoundError:
@@ -121,8 +140,8 @@ def filter_and_copy_to_folder(input_zip_filepath, output_folder_path):
     # 7. Report success and statistics
     print("\n" + "=" * 60)
     print(f"FILTERING COMPLETE!")
-    print(f"Total DOCX files found in input: {files_found}")
-    print(f"Total Case Note files saved: {files_matched}")
+    print(f"Total files found in input: {files_found}")
+    print(f"Total files saved: {files_matched}")
     print(f"Output Folder created: {os.path.abspath(output_folder_path)}")
     print("=" * 60)
 
