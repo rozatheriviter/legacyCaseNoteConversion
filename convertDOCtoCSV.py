@@ -4,7 +4,6 @@ import os              # Standard module for interacting with the operating syst
 import glob            # Standard module for finding files matching a pattern (like '*.docx')
 import sys             # Standard module for system-specific parameters and functions (used for exit, executable path)
 import subprocess      # Standard module for running new applications/commands (used to run 'pip install')
-
 # --- Auto-Installation Function ---
 def install_module(package):
     """Installs a single required module using pip."""
@@ -50,20 +49,40 @@ STOPPER_KEYS = [
 LOOKAHEAD_PATTERN = '|'.join([re.escape(k) for k in STOPPER_KEYS])
 
 
-def extract_client_identifiers(docx_filepath):
+def extract_client_identifiers(file_path):
     """
-    Extracts Client Name and ID (HMIS #) only from the filename, 
-    assuming the format: 'Client Name #ID.docx'.
+    Extracts Client Name and ID (HMIS #) from the filename or parent directory.
+    Format expected: 'Client Name #ID'
     """
     header_data = {}
-    # Get the filename without the path and extension
-    filename_base = os.path.splitext(os.path.basename(docx_filepath))[0]
-    # Regex to find a string followed by an optional space, a '#', and then digits
-    name_id_match = re.match(r'(.+?)\s*#(\d+)', filename_base)
-    # Extract Client Name (group 1) or use the whole filename if no match
-    header_data['Client Name'] = name_id_match.group(1).strip() if name_id_match else filename_base
-    # Extract Client ID (group 2) or set to 'N/A'
-    header_data['Client ID'] = name_id_match.group(2) if name_id_match else 'N/A'
+
+    # Helper to parse name and ID
+    def parse_name_id(text):
+        # Allow optional # before the ID
+        match = re.match(r'(.+?)\s*#?(\d+)', text)
+        if match:
+            return match.group(1).strip(), match.group(2)
+        return None, None
+
+    # 1. Try filename first
+    filename_base = os.path.splitext(os.path.basename(file_path))[0]
+    client_name, client_id = parse_name_id(filename_base)
+
+    if not client_name:
+        # 2. Try parent directory
+        parent_dir = os.path.basename(os.path.dirname(file_path))
+        client_name, client_id = parse_name_id(parent_dir)
+
+    # 3. Fallback
+    if not client_name:
+        if parent_dir and "Room Check" in parent_dir:
+             # Try grandparent directory
+             grandparent_dir = os.path.basename(os.path.dirname(os.path.dirname(file_path)))
+             client_name, client_id = parse_name_id(grandparent_dir)
+
+    header_data['Client Name'] = client_name if client_name else "Unknown"
+    header_data['Client ID'] = client_id if client_id else "N/A"
+
     return header_data
 
 
