@@ -1,0 +1,16 @@
+{
+  "manifest_version": 2,
+  "name": "Ring Reconnect",
+  "version": "1.0",
+  "description": "Automatically clicks the reconnect button on Ring.com live view.",
+  "permissions": [
+    "*://*.ring.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["*://*.ring.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
