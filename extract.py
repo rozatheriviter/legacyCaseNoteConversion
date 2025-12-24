@@ -1,149 +1,88 @@
-import re
 import os
 import sys
 import zipfile
 import glob
 import shutil
-from datetime import datetime, date
+import argparse
+from docx import Document
+from tqdm import tqdm
 
-# Try importing the necessary library, providing instructions if it's missing
-try:
-    from docx import Document # The library needed to read content from Word (.docx) files
-except ImportError:
-    # If python-docx is not installed, print an error and stop the script
-    print("\n--- CRITICAL ERROR: 'python-docx' not installed. ---")
-    print("This library is required to read the contents of the DOCX files.")
-    print("Please install it: pip install python-docx")
-    sys.exit(1)
-
-# --- Configuration ---
-# A temporary folder name used to extract the contents of the input ZIP
-TEMP_DIR = 'temp_zip_extraction_dir'
+def log_message(message, log_file):
+    """Writes message to log file."""
+    if log_file:
+        with open(log_file, 'a', encoding='utf-8') as f:
+            f.write(message + '\n')
 
 def is_case_file(docx_file_path):
     """
-    Checks if a DOCX file contains "Entry Date" or "Exit Date" keywords
-    to confirm it is a structured client case file.
+    Checks if a DOCX file contains "Entry Date" or "Exit Date" keywords.
     """
-
     try:
         document = Document(docx_file_path)
+        for para in document.paragraphs:
+            if "Entry Date" in para.text or "Exit Date" in para.text:
+                return True
+        for table in document.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    if "Entry Date" in cell.text or "Exit Date" in cell.text:
+                        return True
+        return False
     except Exception:
-        # If the file is corrupt or not a true DOCX structure, skip it
         return False
 
-    # Check the main body paragraphs for the keywords
-    for para in document.paragraphs:
-        if any(term in para.text for term in ["Entry Date", "Exit Date"]):
-            return True
+def main():
+    parser = argparse.ArgumentParser(description="Extract and filter DOCX files from ZIP.")
+    parser.add_argument('--zip', required=True, help="Path to input ZIP file")
+    parser.add_argument('--output', required=True, help="Path to output directory")
+    parser.add_argument('--log', required=False, help="Path to log file")
+    args = parser.parse_args()
 
-    # Also check content inside tables for the keywords
-    for table in document.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                if any(term in cell.text for term in ["Entry Date", "Exit Date"]):
-                    return True
+    TEMP_DIR = 'temp_zip_extraction_dir'
 
-    return False # If no date terms are found anywhere, it's not considered a case file
-
-
-def filter_and_copy_to_folder(input_zip_filepath, output_folder_path):
-    """
-    Manages the entire process: extraction, filtering, and copying of matching files
-    to the specified output folder, preserving the structure.
-    """
-
-    # 1. Prepare environment
+    # Cleanup start
     if os.path.exists(TEMP_DIR):
-        shutil.rmtree(TEMP_DIR) # Delete the temporary directory if it already exists
-    os.makedirs(TEMP_DIR, exist_ok=True) # Create a fresh, empty temporary directory
+        shutil.rmtree(TEMP_DIR)
+    os.makedirs(TEMP_DIR, exist_ok=True)
 
-    # 2. Prepare output folder
-    if os.path.exists(output_folder_path):
-        print(f"Warning: Deleting existing output folder: {output_folder_path}")
-        shutil.rmtree(output_folder_path) # Delete output folder if it exists (for clean run)
-    os.makedirs(output_folder_path, exist_ok=True) # Create a fresh, empty output directory
-
-    files_found = 0
-    files_matched = 0
-
-    print(f"\n--- Starting File Filtering for: {os.path.basename(input_zip_filepath)} ---")
+    if os.path.exists(args.output):
+        print(f"  [Info] Cleaning existing output directory: {args.output}")
+        shutil.rmtree(args.output)
+    os.makedirs(args.output, exist_ok=True)
 
     try:
-        # 3. Extract contents of the input zip into the temporary directory
-        with zipfile.ZipFile(input_zip_filepath, 'r') as zip_ref:
+        with zipfile.ZipFile(args.zip, 'r') as zip_ref:
             zip_ref.extractall(TEMP_DIR)
 
-        # 4. Find all .docx files (case-insensitive) inside the temporary directory recursively
         docx_files = glob.glob(os.path.join(TEMP_DIR, '**', '*.docx'), recursive=True)
         docx_files += glob.glob(os.path.join(TEMP_DIR, '**', '*.DOCX'), recursive=True)
-        files_found = len(docx_files)
 
-        if not docx_files:
-            print(f"No DOCX files found inside the ZIP file.")
-            return
+        print(f"  Found {len(docx_files)} DOCX files in archive.")
 
-        # 5. Process each DOCX file
-        for docx_path in docx_files:
-            # Get the path of the file relative to the temp folder (this preserves the original folder structure)
+        match_count = 0
+
+        # Using tqdm for progress bar
+        for docx_path in tqdm(docx_files, desc="Filtering Files", unit="file"):
             relative_path = os.path.relpath(docx_path, TEMP_DIR)
 
-            print(f"  [Checking] {relative_path}...")
-
             if is_case_file(docx_path):
-                # Check passed! Define the destination path in the new output folder
-                destination_path = os.path.join(output_folder_path, relative_path)
-
-                # Ensure the subdirectories in the output folder exist before copying
-                os.makedirs(os.path.dirname(destination_path), exist_ok=True)
-
-                # Copy the file from the temporary location to the final output folder
-                shutil.copy2(docx_path, destination_path) # copy2 attempts to preserve metadata
-
-                files_matched += 1
-                print(f"  [MATCHED] Copied {relative_path} to output folder.")
+                dest_path = os.path.join(args.output, relative_path)
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                shutil.copy2(docx_path, dest_path)
+                match_count += 1
+                log_message(f"[MATCH] {relative_path}", args.log)
             else:
-                # Check failed. Skip this file.
-                print(f"  [Skipped] {relative_path}: Missing 'Entry/Exit Date' tag.")
+                log_message(f"[SKIP] {relative_path} (No Entry/Exit tag)", args.log)
 
+        print(f"  Extracted {match_count} valid case files.")
 
-    except FileNotFoundError:
-        print(f"\n--- ERROR: Input ZIP file not found at '{input_zip_filepath}' ---")
-        return
     except Exception as e:
-        print(f"\n--- FATAL ERROR during processing: {e} ---")
-        return
+        print(f"  Error: {e}")
+        log_message(f"[FATAL ERROR] {e}", args.log)
+        sys.exit(1)
     finally:
-        # 6. Cleanup: Always delete the temporary directory and its contents
         if os.path.exists(TEMP_DIR):
             shutil.rmtree(TEMP_DIR)
 
-    # 7. Report success and statistics
-    print("\n" + "=" * 60)
-    print(f"FILTERING COMPLETE!")
-    print(f"Total DOCX files found in input: {files_found}")
-    print(f"Total Case Note files saved: {files_matched}")
-    print(f"Output Folder created: {os.path.abspath(output_folder_path)}")
-    print("=" * 60)
-
-
 if __name__ == "__main__":
-
-    # --- Collect User Inputs ---
-    # Check if the input file name was passed directly as a command-line argument
-    if len(sys.argv) > 1:
-        input_file = sys.argv[1]
-    else:
-        # Otherwise, ask the user for the input file name
-        input_file = input("Enter the name of the input ZIP file (e.g., 'archive.zip'): ").strip()
-
-    # Ask the user for the desired name of the new output folder
-    output_folder = input("Enter the name for the NEW output FOLDER (e.g., 'casenotes_only'): ").strip()
-
-    if not output_folder:
-        # Use a default name if the user leaves the output name blank
-        print("Output folder name cannot be empty. Using 'filtered_case_notes_folder'.")
-        output_folder = 'filtered_case_notes_folder'
-
-    # Run the main filtering and copying function
-    filter_and_copy_to_folder(input_file, output_folder)
+    main()
